@@ -1,0 +1,26 @@
+[package]
+name = "flawlessbot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+dotenvy = "0.15"
+poise = "0.6"
+serenity = { version = "0.12", default-features = false, features = [
+    "client",
+    "gateway",
+    "rustls_backend",
+    "model",
+    "cache",
+    "utils",
+] }
+sqlx = { version = "0.8", features = [
+    "runtime-tokio-rustls",
+    "postgres",
+    "macros",
+    "migrate",
+] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
