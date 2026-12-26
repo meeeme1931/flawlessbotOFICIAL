@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use axum::{routing::get, Router};
 use poise::serenity_prelude::{
-    self as serenity, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
+    self as serenity, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, EditChannel,
+    PermissionOverwrite, PermissionOverwriteType,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
@@ -86,7 +87,11 @@ async fn help(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
              `/warn <usuario> [razon]` • Dar aviso\n\
              `/warnings <usuario>` • Ver avisos de un usuario\n\
              `/clearwarns <usuario>` • Limpiar avisos\n\
-             `/sanctions <usuario>` • Historial de sanciones",
+             `/sanctions <usuario>` • Historial de sanciones\n\
+             `/slowmode <segundos>` • Modo lento del canal\n\
+             `/lock` • Bloquear canal actual\n\
+             `/unlock` • Desbloquear canal actual\n\
+             `/purge <cantidad>` • Borrar mensajes recientes",
             false,
         );
 
@@ -520,6 +525,173 @@ async fn sanctions(
     Ok(())
 }
 
+/// Configura el modo lento del canal actual (0 a 21600 segundos)
+#[poise::command(slash_command, guild_only)]
+async fn slowmode(
+    ctx: PoiseContext<'_>,
+    #[description = "Segundos de espera (0 para desactivar, máx 21600)"] segundos: u16,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MANAGE_CHANNELS).await {
+        ctx.say("Necesitas el permiso **Gestionar canales**.").await?;
+        return Ok(());
+    }
+
+    if segundos > 21600 {
+        ctx.say("El modo lento no puede superar **21600** segundos (6 horas).")
+            .await?;
+        return Ok(());
+    }
+
+    let channel_id = ctx.channel_id();
+    let edit = EditChannel::new().rate_limit_per_user(segundos as u32);
+    match channel_id.edit(ctx.http(), edit).await {
+        Ok(_) => {
+            let desc = if segundos == 0 {
+                "Modo lento **desactivado** en este canal.".to_string()
+            } else {
+                format!("Modo lento establecido en **{} segundo(s)**.", segundos)
+            };
+            let embed = base_embed("🐢 Modo lento actualizado", COLOR_PRIMARY).description(desc);
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude cambiar el modo lento: {}", e)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Bloquea el canal actual para que @everyone no pueda enviar mensajes
+#[poise::command(slash_command, guild_only)]
+async fn lock(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MANAGE_CHANNELS).await {
+        ctx.say("Necesitas el permiso **Gestionar canales**.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let everyone_role = serenity::RoleId::new(guild_id.get());
+    let mut deny_perms = serenity::Permissions::empty();
+    deny_perms.insert(serenity::Permissions::SEND_MESSAGES);
+
+    let overwrite = PermissionOverwrite {
+        allow: serenity::Permissions::empty(),
+        deny: deny_perms,
+        kind: PermissionOverwriteType::Role(everyone_role),
+    };
+
+    match ctx
+        .channel_id()
+        .create_permission(ctx.http(), overwrite)
+        .await
+    {
+        Ok(_) => {
+            let embed = base_embed("🔒 Canal bloqueado", COLOR_DANGER)
+                .description("Se ha bloqueado el envío de mensajes para `@everyone` en este canal.");
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude bloquear el canal: {}", e)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Desbloquea el canal actual para que @everyone pueda enviar mensajes
+#[poise::command(slash_command, guild_only)]
+async fn unlock(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MANAGE_CHANNELS).await {
+        ctx.say("Necesitas el permiso **Gestionar canales**.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let everyone_role = serenity::RoleId::new(guild_id.get());
+    let mut allow_perms = serenity::Permissions::empty();
+    allow_perms.insert(serenity::Permissions::SEND_MESSAGES);
+
+    let overwrite = PermissionOverwrite {
+        allow: allow_perms,
+        deny: serenity::Permissions::empty(),
+        kind: PermissionOverwriteType::Role(everyone_role),
+    };
+
+    match ctx
+        .channel_id()
+        .create_permission(ctx.http(), overwrite)
+        .await
+    {
+        Ok(_) => {
+            let embed = base_embed("🔓 Canal desbloqueado", COLOR_SUCCESS)
+                .description("Se ha restaurado el permiso de enviar mensajes para `@everyone`.");
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude desbloquear el canal: {}", e)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Borra una cantidad de mensajes recientes del canal (1 a 100)
+#[poise::command(slash_command, guild_only)]
+async fn purge(
+    ctx: PoiseContext<'_>,
+    #[description = "Cantidad de mensajes a borrar (1 a 100)"] cantidad: u8,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MANAGE_MESSAGES).await {
+        ctx.say("Necesitas el permiso **Gestionar mensajes**.").await?;
+        return Ok(());
+    }
+
+    if cantidad == 0 || cantidad > 100 {
+        ctx.say("Elige una cantidad entre **1** y **100**.").await?;
+        return Ok(());
+    }
+
+    let channel_id = ctx.channel_id();
+    let messages = match channel_id
+        .messages(ctx.http(), serenity::GetMessages::new().limit(cantidad))
+        .await
+    {
+        Ok(msgs) => msgs,
+        Err(e) => {
+            ctx.say(format!("No pude obtener los mensajes: {}", e))
+                .await?;
+            return Ok(());
+        }
+    };
+
+    if messages.is_empty() {
+        ctx.say("No hay mensajes recientes para borrar.").await?;
+        return Ok(());
+    }
+
+    let ids: Vec<serenity::MessageId> = messages.into_iter().map(|m| m.id).collect();
+    let count = ids.len();
+
+    if count == 1 {
+        let _ = channel_id.delete_message(ctx.http(), ids[0]).await;
+    } else if let Err(e) = channel_id.delete_messages(ctx.http(), &ids).await {
+        ctx.say(format!("No pude borrar los mensajes: {}", e)).await?;
+        return Ok(());
+    }
+
+    let reply = poise::CreateReply::default()
+        .content(format!("🧹 Se eliminaron **{}** mensaje(s).", count))
+        .ephemeral(true);
+    ctx.send(reply).await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BotError> {
     let _ = dotenvy::dotenv();
@@ -576,6 +748,10 @@ async fn main() -> Result<(), BotError> {
                 warnings(),
                 clearwarns(),
                 sanctions(),
+                slowmode(),
+                lock(),
+                unlock(),
+                purge(),
             ],
             ..Default::default()
         })
