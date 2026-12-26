@@ -675,18 +675,15 @@ async fn purge(
         return Ok(());
     }
 
-    let ids: Vec<serenity::MessageId> = messages.into_iter().map(|m| m.id).collect();
-    let count = ids.len();
-
-    if count == 1 {
-        let _ = channel_id.delete_message(ctx.http(), ids[0]).await;
-    } else if let Err(e) = channel_id.delete_messages(ctx.http(), &ids).await {
-        ctx.say(format!("No pude borrar los mensajes: {}", e)).await?;
-        return Ok(());
+    let mut deleted = 0usize;
+    for msg in messages {
+        if channel_id.delete_message(ctx.http(), msg.id).await.is_ok() {
+            deleted += 1;
+        }
     }
 
     let reply = poise::CreateReply::default()
-        .content(format!("🧹 Se eliminaron **{}** mensaje(s).", count))
+        .content(format!("🧹 Se eliminaron **{}** mensaje(s).", deleted))
         .ephemeral(true);
     ctx.send(reply).await?;
     Ok(())
