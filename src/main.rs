@@ -148,50 +148,11 @@ async fn send_welcome_message(
             .allowed_mentions(CreateAllowedMentions::new().users(vec![user.id]))
     };
 
-    channel.send_message(http, msg).await.map_err(|e| e.to_string())?;
+    channel
+        .send_message(http, msg)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
-}
-
-async fn send_goodbye_message(
-    http: &Arc<serenity::Http>,
-    pool: &PgPool,
-    guild_id: serenity::GuildId,
-    guild_name: &str,
-    member_count: u64,
-    user: &serenity::User,
-) {
-    let row = match sqlx::query(
-        "SELECT goodbye_channel_id, goodbye_message FROM guilds WHERE guild_id = $1",
-    )
-    .bind(guild_id.get() as i64)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(Some(r)) => r,
-        _ => return,
-    };
-
-    let ch_id: Option<i64> = row.get("goodbye_channel_id");
-    let Some(channel_val) = ch_id.filter(|&id| id > 0) else {
-        return;
-    };
-
-    let template: String = row.get("goodbye_message");
-    let text = format_template(&template, user, guild_name, member_count);
-    let channel = serenity::ChannelId::new(channel_val as u64);
-
-    let embed = base_embed("👋 Miembro salió", COLOR_WARN)
-        .thumbnail(user.face())
-        .description(text);
-
-    let _ = channel
-        .send_message(
-            http,
-            CreateMessage::new()
-                .embed(embed)
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await;
 }
 
 /// Comprueba latencia y estado del bot
@@ -259,7 +220,7 @@ async fn help(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
 #[poise::command(slash_command, guild_only)]
 async fn setwelcome(
     ctx: PoiseContext<'_>,
-    #[description = "Canal de bienvenida"] channel: serenity::GuildChannel,
+    #[description = "Canal de bienvenida"] channel: serenity::ChannelId,
     #[description = "Usar embed (true/false)"] use_embed: Option<bool>,
     #[description = "Mensaje ({usuario}, {nombre}, {servidor}, {miembro})"] mensaje: Option<String>,
 ) -> Result<(), PoiseError> {
@@ -289,7 +250,7 @@ async fn setwelcome(
     sqlx::query(
         "UPDATE guilds SET welcome_channel_id = $1, welcome_embed = $2, welcome_message = $3 WHERE guild_id = $4",
     )
-    .bind(channel.id.get() as i64)
+    .bind(channel.get() as i64)
     .bind(embed_flag)
     .bind(&final_msg)
     .bind(guild_id.get() as i64)
@@ -297,7 +258,7 @@ async fn setwelcome(
     .await?;
 
     let embed = base_embed("✅ Bienvenida configurada", COLOR_SUCCESS)
-        .field("Canal", format!("<#{}>", channel.id), true)
+        .field("Canal", format!("<#{}>", channel), true)
         .field("Embed", if embed_flag { "Activado" } else { "Texto plano" }, true)
         .field("Mensaje", final_msg, false);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
@@ -308,7 +269,7 @@ async fn setwelcome(
 #[poise::command(slash_command, guild_only)]
 async fn setgoodbye(
     ctx: PoiseContext<'_>,
-    #[description = "Canal de despedida"] channel: serenity::GuildChannel,
+    #[description = "Canal de despedida"] channel: serenity::ChannelId,
     #[description = "Mensaje ({usuario}, {nombre}, {servidor}, {miembro})"] mensaje: Option<String>,
 ) -> Result<(), PoiseError> {
     if !user_has_perm(&ctx, serenity::Permissions::MANAGE_GUILD).await {
@@ -336,14 +297,14 @@ async fn setgoodbye(
     sqlx::query(
         "UPDATE guilds SET goodbye_channel_id = $1, goodbye_message = $2 WHERE guild_id = $3",
     )
-    .bind(channel.id.get() as i64)
+    .bind(channel.get() as i64)
     .bind(&final_msg)
     .bind(guild_id.get() as i64)
     .execute(&ctx.data().db)
     .await?;
 
     let embed = base_embed("✅ Despedida configurada", COLOR_SUCCESS)
-        .field("Canal", format!("<#{}>", channel.id), true)
+        .field("Canal", format!("<#{}>", channel), true)
         .field("Mensaje", final_msg, false);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
@@ -353,7 +314,7 @@ async fn setgoodbye(
 #[poise::command(slash_command, guild_only)]
 async fn setcounter(
     ctx: PoiseContext<'_>,
-    #[description = "Canal para el contador"] channel: serenity::GuildChannel,
+    #[description = "Canal para el contador"] channel: serenity::ChannelId,
     #[description = "Meta de miembros (0 para sin meta)"] meta: Option<i32>,
 ) -> Result<(), PoiseError> {
     if !user_has_perm(&ctx, serenity::Permissions::MANAGE_GUILD).await {
@@ -376,7 +337,7 @@ async fn setcounter(
     sqlx::query(
         "UPDATE guilds SET counter_channel_id = $1, counter_goal = $2 WHERE guild_id = $3",
     )
-    .bind(channel.id.get() as i64)
+    .bind(channel.get() as i64)
     .bind(goal_val)
     .bind(guild_id.get() as i64)
     .execute(&ctx.data().db)
@@ -393,7 +354,7 @@ async fn setcounter(
         .map(|g| format!("**{}**", g))
         .unwrap_or_else(|| "Sin meta".to_string());
     let embed = base_embed("📊 Contador configurado", COLOR_SUCCESS)
-        .field("Canal", format!("<#{}>", channel.id), true)
+        .field("Canal", format!("<#{}>", channel), true)
         .field("Meta", goal_text, true);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
@@ -1035,50 +996,6 @@ async fn purge(
     Ok(())
 }
 
-async fn handle_event(
-    ctx: &serenity::Context,
-    event: &serenity::FullEvent,
-    _framework: poise::FrameworkContext<'_, BotState, PoiseError>,
-    data: &BotState,
-) -> Result<(), PoiseError> {
-    match event {
-        serenity::FullEvent::GuildMemberAddition { new_member } => {
-            let guild_id = new_member.guild_id;
-            let (guild_name, member_count) = match ctx.cache.guild(guild_id) {
-                Some(g) => (g.name.clone(), g.member_count),
-                None => ("Servidor".to_string(), 0),
-            };
-            let _ = ensure_guild_row(&data.db, guild_id.get()).await;
-            let _ = send_welcome_message(
-                &ctx.http,
-                &data.db,
-                guild_id,
-                &guild_name,
-                member_count,
-                &new_member.user,
-            )
-            .await;
-            update_member_counter(&ctx.http, &data.db, guild_id, &guild_name, member_count).await;
-        }
-        serenity::FullEvent::GuildMemberRemove {
-            guild_id,
-            user,
-            member_data_if_available: _,
-        } => {
-            let (guild_name, member_count) = match ctx.cache.guild(*guild_id) {
-                Some(g) => (g.name.clone(), g.member_count),
-                None => ("Servidor".to_string(), 0),
-            };
-            let _ = ensure_guild_row(&data.db, guild_id.get()).await;
-            send_goodbye_message(&ctx.http, &data.db, *guild_id, &guild_name, member_count, user)
-                .await;
-            update_member_counter(&ctx.http, &data.db, *guild_id, &guild_name, member_count).await;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<(), BotError> {
     let _ = dotenvy::dotenv();
@@ -1144,9 +1061,6 @@ async fn main() -> Result<(), BotError> {
                 unlock(),
                 purge(),
             ],
-            event_handler: |ctx, event, framework, data| {
-                Box::pin(handle_event(ctx, event, framework, data))
-            },
             ..Default::default()
         })
         .setup(move |ctx, ready, framework| {
