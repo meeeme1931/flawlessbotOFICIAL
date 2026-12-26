@@ -89,8 +89,8 @@ async fn update_member_counter(
         _ => return,
     };
 
-    let counter_ch: Option<i64> = row.get("counter_channel_id");
-    let goal: Option<i32> = row.get("counter_goal");
+    let counter_ch: Option<i64> = row.try_get("counter_channel_id").unwrap_or(None);
+    let goal: Option<i32> = row.try_get("counter_goal").unwrap_or(None);
 
     if let Some(ch_id) = counter_ch {
         if ch_id > 0 {
@@ -125,13 +125,20 @@ async fn send_welcome_message(
         return Ok(false);
     };
 
-    let ch_id: Option<i64> = r.get("welcome_channel_id");
+    let ch_id: Option<i64> = r.try_get("welcome_channel_id").unwrap_or(None);
     let Some(channel_val) = ch_id.filter(|&id| id > 0) else {
         return Ok(false);
     };
 
-    let template: String = r.get("welcome_message");
-    let use_embed: bool = r.get("welcome_embed");
+    let template: String = r
+        .try_get::<Option<String>, _>("welcome_message")
+        .unwrap_or(None)
+        .unwrap_or_else(|| "¡Bienvenido/a {usuario} a {servidor}!".to_string());
+    let use_embed: bool = r
+        .try_get::<Option<bool>, _>("welcome_embed")
+        .unwrap_or(None)
+        .unwrap_or(true);
+
     let text = format_template(&template, user, guild_name, member_count);
     let channel = serenity::ChannelId::new(channel_val as u64);
 
@@ -241,7 +248,10 @@ async fn setwelcome(
         .bind(guild_id.get() as i64)
         .fetch_one(&ctx.data().db)
         .await?;
-    let current_msg: String = current_row.get("welcome_message");
+    let current_msg: String = current_row
+        .try_get::<Option<String>, _>("welcome_message")
+        .unwrap_or(None)
+        .unwrap_or_else(|| "¡Bienvenido/a {usuario} a {servidor}!".to_string());
     let final_msg = mensaje
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
@@ -288,7 +298,10 @@ async fn setgoodbye(
         .bind(guild_id.get() as i64)
         .fetch_one(&ctx.data().db)
         .await?;
-    let current_msg: String = current_row.get("goodbye_message");
+    let current_msg: String = current_row
+        .try_get::<Option<String>, _>("goodbye_message")
+        .unwrap_or(None)
+        .unwrap_or_else(|| "¡Hasta pronto, {nombre}!".to_string());
     let final_msg = mensaje
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
@@ -711,7 +724,7 @@ async fn warn(
         .bind(u_id)
         .fetch_one(&ctx.data().db)
         .await?;
-    let total_warns: i64 = row.get("total");
+    let total_warns: i64 = row.try_get("total").unwrap_or(0);
 
     let embed = base_embed("⚠️ Aviso registrado", COLOR_WARN)
         .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
@@ -749,8 +762,11 @@ async fn warnings(
 
     let mut lines = Vec::new();
     for r in rows {
-        let id: i64 = r.get("id");
-        let reason: String = r.get("reason");
+        let id: i64 = r.try_get("id").unwrap_or(0);
+        let reason: String = r
+            .try_get::<Option<String>, _>("reason")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "Sin motivo".to_string());
         lines.push(format!("`#{}` • {}", id, reason));
     }
 
@@ -821,9 +837,15 @@ async fn sanctions(
 
     let mut lines = Vec::new();
     for r in rows {
-        let id: i64 = r.get("id");
-        let action: String = r.get("action");
-        let reason: String = r.get("reason");
+        let id: i64 = r.try_get("id").unwrap_or(0);
+        let action: String = r
+            .try_get::<Option<String>, _>("action")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "accion".to_string());
+        let reason: String = r
+            .try_get::<Option<String>, _>("reason")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "Sin motivo".to_string());
         lines.push(format!("`#{}` **[{}]** • {}", id, action.to_uppercase(), reason));
     }
 
