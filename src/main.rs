@@ -1,0 +1,414 @@
+mod config;
+mod error;
+mod state;
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use axum::{routing::get, Router};
+use poise::serenity_prelude::{
+    self as serenity, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
+};
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::config::Config;
+use crate::error::BotError;
+use crate::state::BotState;
+
+type PoiseError = Box<dyn std::error::Error + Send + Sync>;
+type PoiseContext<'a> = poise::Context<'a, BotState, PoiseError>;
+
+const COLOR_PRIMARY: u32 = 0x5865F2;
+const COLOR_SUCCESS: u32 = 0x57F287;
+const COLOR_DANGER: u32 = 0xED4245;
+
+fn base_embed(title: &str, color: u32) -> CreateEmbed {
+    CreateEmbed::new()
+        .title(title)
+        .color(color)
+        .footer(CreateEmbedFooter::new("FLAWLESSBOT"))
+}
+
+async fn health_check() -> &'static str {
+    "ok"
+}
+
+async fn user_has_perm(ctx: &PoiseContext<'_>, perm: serenity::Permissions) -> bool {
+    if let Some(member) = ctx.author_member().await {
+        if let Some(perms) = member.permissions {
+            return perms.contains(perm);
+        }
+    }
+    false
+}
+
+/// Comprueba latencia y estado del bot
+#[poise::command(slash_command)]
+async fn ping(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
+    let start = Instant::now();
+    ctx.send(
+        poise::CreateReply::default().embed(
+            base_embed("🏓 Pong!", COLOR_SUCCESS)
+                .description("FLAWLESSBOT está en línea y funcionando."),
+        ),
+    )
+    .await?;
+
+    let elapsed_ms = start.elapsed().as_millis();
+    ctx.say(format!("⚡ Latencia de respuesta: **{} ms**", elapsed_ms))
+        .await?;
+    Ok(())
+}
+
+/// Muestra el menú de comandos disponibles
+#[poise::command(slash_command)]
+async fn help(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
+    let embed = base_embed("✨ Comandos — FLAWLESSBOT", COLOR_PRIMARY)
+        .field(
+            "📌 Información y Utilidad",
+            "`/ping` • Estado y latencia\n\
+             `/help` • Menú de comandos\n\
+             `/serverinfo` • Datos del servidor\n\
+             `/userinfo [usuario]` • Datos de un usuario\n\
+             `/avatar [usuario]` • Avatar en grande\n\
+             `/say <mensaje>` • Mensaje limpio\n\
+             `/poll <pregunta> <op1> <op2>` • Encuesta",
+            false,
+        )
+        .field(
+            "🛡️ Moderación",
+            "`/kick <usuario> [razon]` • Expulsar miembro\n\
+             `/ban <usuario> [razon]` • Banear miembro\n\
+             `/unban <user_id>` • Quitar baneo por ID",
+            false,
+        );
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Muestra información del servidor actual
+#[poise::command(slash_command, guild_only)]
+async fn serverinfo(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => {
+            ctx.say("Este comando solo funciona dentro de un servidor.").await?;
+            return Ok(());
+        }
+    };
+
+    let (guild_name, member_count, icon_url) = match ctx.guild() {
+        Some(g) => (g.name.clone(), g.member_count, g.icon_url()),
+        None => ("Servidor".to_string(), 0, None),
+    };
+
+    let mut embed = base_embed(&format!("🏰 {}", guild_name), COLOR_PRIMARY)
+        .field("🆔 ID", format!("`{}`", guild_id), true)
+        .field("👥 Miembros", format!("**{}**", member_count), true);
+
+    if let Some(url) = icon_url {
+        embed = embed.thumbnail(url);
+    }
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Muestra información de un usuario
+#[poise::command(slash_command)]
+async fn userinfo(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario a consultar"] user: Option<serenity::User>,
+) -> Result<(), PoiseError> {
+    let (user_name, user_id, is_bot, avatar_url) = {
+        let target = user.as_ref().unwrap_or_else(|| ctx.author());
+        (target.name.clone(), target.id, target.bot, target.face())
+    };
+
+    let embed = base_embed(&format!("👤 {}", user_name), COLOR_PRIMARY)
+        .thumbnail(avatar_url)
+        .field("🆔 ID", format!("`{}`", user_id), true)
+        .field("🤖 Bot", if is_bot { "Sí" } else { "No" }, true);
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Muestra el avatar de un usuario
+#[poise::command(slash_command)]
+async fn avatar(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario"] user: Option<serenity::User>,
+) -> Result<(), PoiseError> {
+    let (user_name, avatar_url) = {
+        let target = user.as_ref().unwrap_or_else(|| ctx.author());
+        (target.name.clone(), target.face())
+    };
+
+    let embed = base_embed(&format!("🖼️ Avatar de {}", user_name), COLOR_PRIMARY)
+        .image(avatar_url);
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Crea una encuesta rápida con dos opciones
+#[poise::command(slash_command, guild_only)]
+async fn poll(
+    ctx: PoiseContext<'_>,
+    #[description = "Pregunta"] pregunta: String,
+    #[description = "Opción 1"] opcion_1: String,
+    #[description = "Opción 2"] opcion_2: String,
+) -> Result<(), PoiseError> {
+    let embed = base_embed("📊 Encuesta", COLOR_PRIMARY)
+        .description(format!("**{}**", pregunta.trim()))
+        .field("1️⃣", opcion_1.trim(), false)
+        .field("2️⃣", opcion_2.trim(), false);
+
+    let reply = ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    let msg = reply.message().await?;
+    let _ = msg
+        .react(ctx.http(), serenity::ReactionType::Unicode("1️⃣".to_string()))
+        .await;
+    let _ = msg
+        .react(ctx.http(), serenity::ReactionType::Unicode("2️⃣".to_string()))
+        .await;
+    Ok(())
+}
+
+/// Envía un mensaje como el bot sin menciones masivas
+#[poise::command(slash_command, guild_only)]
+async fn say(
+    ctx: PoiseContext<'_>,
+    #[description = "Mensaje"] mensaje: String,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MANAGE_MESSAGES).await {
+        ctx.say("Necesitas el permiso **Gestionar mensajes**.").await?;
+        return Ok(());
+    }
+
+    let clean = mensaje.trim();
+    if clean.is_empty() {
+        ctx.say("Escribe un mensaje no vacío.").await?;
+        return Ok(());
+    }
+
+    let builder = poise::CreateReply::default()
+        .content(clean)
+        .allowed_mentions(CreateAllowedMentions::new());
+    ctx.send(builder).await?;
+    Ok(())
+}
+
+/// Expulsa a un miembro del servidor
+#[poise::command(slash_command, guild_only)]
+async fn kick(
+    ctx: PoiseContext<'_>,
+    #[description = "Miembro"] user: serenity::User,
+    #[description = "Motivo"] razon: Option<String>,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::KICK_MEMBERS).await {
+        ctx.say("Necesitas el permiso **Expulsar miembros**.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let bot_id = ctx.cache().current_user().id;
+    if user.id == ctx.author().id || user.id == bot_id {
+        ctx.say("No puedes expulsar a este usuario.").await?;
+        return Ok(());
+    }
+
+    let motivo = razon.unwrap_or_else(|| "Sin motivo especificado".to_string());
+    match guild_id.kick_with_reason(ctx.http(), user.id, &motivo).await {
+        Ok(_) => {
+            let embed = base_embed("👢 Expulsado", COLOR_DANGER)
+                .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
+                .field("Motivo", motivo, false);
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude expulsar a **{}**: {}", user.name, e)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Banea a un miembro del servidor
+#[poise::command(slash_command, guild_only)]
+async fn ban(
+    ctx: PoiseContext<'_>,
+    #[description = "Miembro"] user: serenity::User,
+    #[description = "Motivo"] razon: Option<String>,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::BAN_MEMBERS).await {
+        ctx.say("Necesitas el permiso **Banear miembros**.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let bot_id = ctx.cache().current_user().id;
+    if user.id == ctx.author().id || user.id == bot_id {
+        ctx.say("No puedes banear a este usuario.").await?;
+        return Ok(());
+    }
+
+    let motivo = razon.unwrap_or_else(|| "Sin motivo especificado".to_string());
+    match guild_id.ban_with_reason(ctx.http(), user.id, 0, &motivo).await {
+        Ok(_) => {
+            let embed = base_embed("🔨 Baneado", COLOR_DANGER)
+                .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
+                .field("Motivo", motivo, false);
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude banear a **{}**: {}", user.name, e)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Quita el baneo por ID de usuario
+#[poise::command(slash_command, guild_only)]
+async fn unban(
+    ctx: PoiseContext<'_>,
+    #[description = "ID de usuario"] user_id: String,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::BAN_MEMBERS).await {
+        ctx.say("Necesitas el permiso **Banear miembros**.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let parsed_id: u64 = match user_id.trim().parse() {
+        Ok(id) => id,
+        Err(_) => {
+            ctx.say("Escribe un ID numérico válido.").await?;
+            return Ok(());
+        }
+    };
+
+    let target_id = serenity::UserId::new(parsed_id);
+    match guild_id.unban(ctx.http(), target_id).await {
+        Ok(_) => {
+            let embed = base_embed("✅ Desbaneado", COLOR_SUCCESS)
+                .field("ID", format!("`{}`", target_id), false);
+            ctx.send(poise::CreateReply::default().embed(embed)).await?;
+        }
+        Err(e) => {
+            ctx.say(format!("No pude desbanear el ID `{}`: {}", target_id, e)).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BotError> {
+    let _ = dotenvy::dotenv();
+
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let cfg = Config::from_env().map_err(BotError::Config)?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&cfg.database_url)
+        .await
+        .map_err(|e| BotError::Database(e.to_string()))?;
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .map_err(|e| BotError::Database(e.to_string()))?;
+
+    let bot_state = BotState::new(cfg.clone(), pool);
+    let dev_guild_id = cfg.dev_guild_id;
+
+    let app = Router::new().route("/health", get(health_check));
+    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+
+    tokio::spawn(async move {
+        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
+
+    tracing::info!("Servidor /health escuchando en el puerto {}", cfg.port);
+
+    let framework = poise::Framework::builder()
+        .options(poise::FrameworkOptions {
+            commands: vec![
+                ping(),
+                help(),
+                serverinfo(),
+                userinfo(),
+                avatar(),
+                poll(),
+                say(),
+                kick(),
+                ban(),
+                unban(),
+            ],
+            ..Default::default()
+        })
+        .setup(move |ctx, ready, framework| {
+            Box::pin(async move {
+                tracing::info!("Bot conectado como {}", ready.user.name);
+                if let Some(guild_id) = dev_guild_id {
+                    poise::builtins::register_in_guild(
+                        ctx,
+                        &framework.options().commands,
+                        serenity::GuildId::new(guild_id),
+                    )
+                    .await?;
+                } else {
+                    poise::builtins::register_globally(ctx, &framework.options().commands)
+                        .await?;
+                }
+                Ok(bot_state)
+            })
+        })
+        .build();
+
+    let intents = serenity::GatewayIntents::non_privileged()
+        | serenity::GatewayIntents::GUILD_MEMBERS
+        | serenity::GatewayIntents::MESSAGE_CONTENT;
+
+    let mut client = serenity::ClientBuilder::new(cfg.discord_token, intents)
+        .framework(framework)
+        .await
+        .map_err(|e| BotError::Internal(e.to_string()))?;
+
+    let shard_manager = client.shard_manager.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        shard_manager.shutdown_all().await;
+    });
+
+    client
+        .start()
+        .await
+        .map_err(|e| BotError::Internal(e.to_string()))?;
+
+    Ok(())
+}
