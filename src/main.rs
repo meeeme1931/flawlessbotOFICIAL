@@ -542,9 +542,8 @@ async fn slowmode(
         return Ok(());
     }
 
-    let channel_id = ctx.channel_id();
-    let edit = EditChannel::new().rate_limit_per_user(segundos as u32);
-    match channel_id.edit(ctx.http(), edit).await {
+    let edit = EditChannel::new().rate_limit_per_user(segundos);
+    match ctx.channel_id().edit(ctx.http(), edit).await {
         Ok(_) => {
             let desc = if segundos == 0 {
                 "Modo lento **desactivado** en este canal.".to_string()
@@ -584,8 +583,11 @@ async fn lock(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
         kind: PermissionOverwriteType::Role(everyone_role),
     };
 
-    let edit = EditChannel::new().permissions(vec![overwrite]);
-    match ctx.channel_id().edit(ctx.http(), edit).await {
+    match ctx
+        .channel_id()
+        .create_permission(ctx.http(), overwrite)
+        .await
+    {
         Ok(_) => {
             let embed = base_embed("🔒 Canal bloqueado", COLOR_DANGER)
                 .description("Se ha bloqueado el envío de mensajes para `@everyone` en este canal.");
@@ -621,8 +623,11 @@ async fn unlock(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
         kind: PermissionOverwriteType::Role(everyone_role),
     };
 
-    let edit = EditChannel::new().permissions(vec![overwrite]);
-    match ctx.channel_id().edit(ctx.http(), edit).await {
+    match ctx
+        .channel_id()
+        .create_permission(ctx.http(), overwrite)
+        .await
+    {
         Ok(_) => {
             let embed = base_embed("🔓 Canal desbloqueado", COLOR_SUCCESS)
                 .description("Se ha restaurado el permiso de enviar mensajes para `@everyone`.");
@@ -634,6 +639,7 @@ async fn unlock(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
     }
     Ok(())
 }
+
 /// Borra una cantidad de mensajes recientes del canal (1 a 100)
 #[poise::command(slash_command, guild_only)]
 async fn purge(
