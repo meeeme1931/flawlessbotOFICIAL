@@ -10,6 +10,7 @@ use poise::serenity_prelude::{
     self as serenity, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
 };
 use sqlx::postgres::PgPoolOptions;
+use sqlx::Row;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -21,6 +22,7 @@ type PoiseContext<'a> = poise::Context<'a, BotState, PoiseError>;
 
 const COLOR_PRIMARY: u32 = 0x5865F2;
 const COLOR_SUCCESS: u32 = 0x57F287;
+const COLOR_WARN: u32 = 0xFEE75C;
 const COLOR_DANGER: u32 = 0xED4245;
 
 fn base_embed(title: &str, color: u32) -> CreateEmbed {
@@ -77,10 +79,14 @@ async fn help(ctx: PoiseContext<'_>) -> Result<(), PoiseError> {
             false,
         )
         .field(
-            "🛡️ Moderación",
+            "🛡️ Moderación y Sanciones",
             "`/kick <usuario> [razon]` • Expulsar miembro\n\
              `/ban <usuario> [razon]` • Banear miembro\n\
-             `/unban <user_id>` • Quitar baneo por ID",
+             `/unban <user_id>` • Quitar baneo por ID\n\
+             `/warn <usuario> [razon]` • Dar aviso\n\
+             `/warnings <usuario>` • Ver avisos de un usuario\n\
+             `/clearwarns <usuario>` • Limpiar avisos\n\
+             `/sanctions <usuario>` • Historial de sanciones",
             false,
         );
 
@@ -228,6 +234,16 @@ async fn kick(
     let motivo = razon.unwrap_or_else(|| "Sin motivo especificado".to_string());
     match guild_id.kick_with_reason(ctx.http(), user.id, &motivo).await {
         Ok(_) => {
+            let _ = sqlx::query(
+                "INSERT INTO sanctions (guild_id, user_id, moderator_id, action, reason) VALUES ($1, $2, $3, 'kick', $4)",
+            )
+            .bind(guild_id.get() as i64)
+            .bind(user.id.get() as i64)
+            .bind(ctx.author().id.get() as i64)
+            .bind(&motivo)
+            .execute(&ctx.data().db)
+            .await;
+
             let embed = base_embed("👢 Expulsado", COLOR_DANGER)
                 .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
                 .field("Motivo", motivo, false);
@@ -266,6 +282,16 @@ async fn ban(
     let motivo = razon.unwrap_or_else(|| "Sin motivo especificado".to_string());
     match guild_id.ban_with_reason(ctx.http(), user.id, 0, &motivo).await {
         Ok(_) => {
+            let _ = sqlx::query(
+                "INSERT INTO sanctions (guild_id, user_id, moderator_id, action, reason) VALUES ($1, $2, $3, 'ban', $4)",
+            )
+            .bind(guild_id.get() as i64)
+            .bind(user.id.get() as i64)
+            .bind(ctx.author().id.get() as i64)
+            .bind(&motivo)
+            .execute(&ctx.data().db)
+            .await;
+
             let embed = base_embed("🔨 Baneado", COLOR_DANGER)
                 .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
                 .field("Motivo", motivo, false);
@@ -313,6 +339,184 @@ async fn unban(
             ctx.say(format!("No pude desbanear el ID `{}`: {}", target_id, e)).await?;
         }
     }
+    Ok(())
+}
+
+/// Registra un aviso (warn) para un usuario
+#[poise::command(slash_command, guild_only)]
+async fn warn(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario"] user: serenity::User,
+    #[description = "Motivo del aviso"] razon: Option<String>,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MODERATE_MEMBERS).await
+        && !user_has_perm(&ctx, serenity::Permissions::KICK_MEMBERS).await
+    {
+        ctx.say("Necesitas permiso para moderar o expulsar miembros.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let motivo = razon.unwrap_or_else(|| "Sin motivo especificado".to_string());
+    let g_id = guild_id.get() as i64;
+    let u_id = user.id.get() as i64;
+    let m_id = ctx.author().id.get() as i64;
+
+    let _ = sqlx::query(
+        "INSERT INTO guilds (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
+    )
+    .bind(g_id)
+    .execute(&ctx.data().db)
+    .await;
+
+    sqlx::query(
+        "INSERT INTO warns (guild_id, user_id, moderator_id, reason) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(g_id)
+    .bind(u_id)
+    .bind(m_id)
+    .bind(&motivo)
+    .execute(&ctx.data().db)
+    .await?;
+
+    let _ = sqlx::query(
+        "INSERT INTO sanctions (guild_id, user_id, moderator_id, action, reason) VALUES ($1, $2, $3, 'warn', $4)",
+    )
+    .bind(g_id)
+    .bind(u_id)
+    .bind(m_id)
+    .bind(&motivo)
+    .execute(&ctx.data().db)
+    .await;
+
+    let row = sqlx::query("SELECT COUNT(*) AS total FROM warns WHERE guild_id = $1 AND user_id = $2")
+        .bind(g_id)
+        .bind(u_id)
+        .fetch_one(&ctx.data().db)
+        .await?;
+    let total_warns: i64 = row.get("total");
+
+    let embed = base_embed("⚠️ Aviso registrado", COLOR_WARN)
+        .field("Usuario", format!("{} (`{}`)", user.name, user.id), false)
+        .field("Total de avisos", format!("**{}**", total_warns), true)
+        .field("Motivo", motivo, false);
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Muestra los avisos activos de un usuario
+#[poise::command(slash_command, guild_only)]
+async fn warnings(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario"] user: serenity::User,
+) -> Result<(), PoiseError> {
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let rows = sqlx::query(
+        "SELECT id, reason FROM warns WHERE guild_id = $1 AND user_id = $2 ORDER BY id DESC LIMIT 10",
+    )
+    .bind(guild_id.get() as i64)
+    .bind(user.id.get() as i64)
+    .fetch_all(&ctx.data().db)
+    .await?;
+
+    if rows.is_empty() {
+        ctx.say(format!("**{}** no tiene avisos registrados.", user.name))
+            .await?;
+        return Ok(());
+    }
+
+    let mut lines = Vec::new();
+    for r in rows {
+        let id: i64 = r.get("id");
+        let reason: String = r.get("reason");
+        lines.push(format!("`#{}` • {}", id, reason));
+    }
+
+    let embed = base_embed(&format!("📋 Avisos de {}", user.name), COLOR_WARN)
+        .description(lines.join("\n"));
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Borra todos los avisos de un usuario
+#[poise::command(slash_command, guild_only)]
+async fn clearwarns(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario"] user: serenity::User,
+) -> Result<(), PoiseError> {
+    if !user_has_perm(&ctx, serenity::Permissions::MODERATE_MEMBERS).await
+        && !user_has_perm(&ctx, serenity::Permissions::KICK_MEMBERS).await
+    {
+        ctx.say("Necesitas permiso para moderar o expulsar miembros.").await?;
+        return Ok(());
+    }
+
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let res = sqlx::query("DELETE FROM warns WHERE guild_id = $1 AND user_id = $2")
+        .bind(guild_id.get() as i64)
+        .bind(user.id.get() as i64)
+        .execute(&ctx.data().db)
+        .await?;
+
+    let embed = base_embed("🧹 Avisos limpiados", COLOR_SUCCESS)
+        .description(format!(
+            "Se eliminaron **{}** aviso(s) de **{}**.",
+            res.rows_affected(),
+            user.name
+        ));
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Muestra el historial de sanciones de un usuario
+#[poise::command(slash_command, guild_only)]
+async fn sanctions(
+    ctx: PoiseContext<'_>,
+    #[description = "Usuario"] user: serenity::User,
+) -> Result<(), PoiseError> {
+    let guild_id = match ctx.guild_id() {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+
+    let rows = sqlx::query(
+        "SELECT id, action, reason FROM sanctions WHERE guild_id = $1 AND user_id = $2 ORDER BY id DESC LIMIT 10",
+    )
+    .bind(guild_id.get() as i64)
+    .bind(user.id.get() as i64)
+    .fetch_all(&ctx.data().db)
+    .await?;
+
+    if rows.is_empty() {
+        ctx.say(format!("**{}** no tiene sanciones en su historial.", user.name))
+            .await?;
+        return Ok(());
+    }
+
+    let mut lines = Vec::new();
+    for r in rows {
+        let id: i64 = r.get("id");
+        let action: String = r.get("action");
+        let reason: String = r.get("reason");
+        lines.push(format!("`#{}` **[{}]** • {}", id, action.to_uppercase(), reason));
+    }
+
+    let embed = base_embed(&format!("📁 Historial de {}", user.name), COLOR_PRIMARY)
+        .description(lines.join("\n"));
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
@@ -368,6 +572,10 @@ async fn main() -> Result<(), BotError> {
                 kick(),
                 ban(),
                 unban(),
+                warn(),
+                warnings(),
+                clearwarns(),
+                sanctions(),
             ],
             ..Default::default()
         })
